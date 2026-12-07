@@ -3,37 +3,62 @@ set -euo pipefail
 
 echo "Initializing your CKA exam environment! Please wait, this process will take approximately 3 minutes. No additional output will be displayed until the setup is complete."
 
-# 1. Copy dependency setup script to each node
-scp -o StrictHostKeyChecking=no $HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh controller:/tmp/kubeadm-deps.sh
-scp -o StrictHostKeyChecking=no $HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh node-1:/tmp/kubeadm-deps.sh
-scp -o StrictHostKeyChecking=no $HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh node-2:/tmp/kubeadm-deps.sh
+NODES="controller node-1 node-2"
+
+# 1. Copy dependency setup script (and containerd config, if present) to each node
+#    Pushing from bchd uses the existing SSH keys, so the nodes never need to
+#    log back into bchd with a password.
+CONTAINERD_TOML="$HOME/mycode/config/containerd_config.toml"
+for HOST in ${NODES}; do
+  scp -o StrictHostKeyChecking=no "$HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh" "${HOST}:/tmp/kubeadm-deps.sh"
+  if [ -f "${CONTAINERD_TOML}" ]; then
+    scp -o StrictHostKeyChecking=no "${CONTAINERD_TOML}" "${HOST}:/tmp/containerd_config.toml"
+  fi
+done
 
 # 2. Run kubeadm-deps.sh in parallel on all nodes
-#    Each job's PID is captured so a failure on any node stops the script.
 echo "Installing dependencies on all nodes..."
-ssh controller "bash /tmp/kubeadm-deps.sh" & p1=$!
-ssh node-1 "bash /tmp/kubeadm-deps.sh" & p2=$!
-ssh node-2 "bash /tmp/kubeadm-deps.sh" & p3=$!
-wait $p1
-wait $p2
-wait $p3
+ssh controller "bash /tmp/kubeadm-deps.sh" &
+ssh node-1 "bash /tmp/kubeadm-deps.sh" &
+ssh node-2 "bash /tmp/kubeadm-deps.sh" &
+wait
 
 # -------------------------------------------------------------------------
 # ### FIX CONTAINERD CONFIGURATION ###
 # This block is added to fix the 'unknown service runtime.v1.RuntimeService' error
 # -------------------------------------------------------------------------
 echo "Configuring containerd (SystemdCgroup) on all nodes..."
-for HOST in controller node-1 node-2; do
-  ssh -o StrictHostKeyChecking=no $HOST << 'CONTAINERD_FIX'
-    # Create dir if not exists
-    sudo mkdir -p /etc/containerd
-    # Generate default config (enables CRI plugin)
-    sudo containerd config default | sudo tee /etc/containerd/config.toml >/dev/null
-    # Set SystemdCgroup to true (Required for K8s 1.25+)
-    sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
-    # Restart containerd to apply changes
-    sudo systemctl restart containerd
+for HOST in ${NODES}; do
+  ssh -o StrictHostKeyChecking=no "${HOST}" 'bash -s' << 'CONTAINERD_FIX'
+set -euo pipefail
+# Create dir if not exists
+sudo mkdir -p /etc/containerd
+# Generate default config (enables CRI plugin)
+sudo containerd config default | sudo tee /etc/containerd/config.toml >/dev/null
+# Set SystemdCgroup to true (Required for K8s 1.25+)
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+# Restart containerd to apply changes
+sudo systemctl restart containerd
 CONTAINERD_FIX
+done
+# -------------------------------------------------------------------------
+
+# -------------------------------------------------------------------------
+# ### VERIFY IP FORWARDING RIGHT BEFORE KUBEADM ###
+# kubeadm preflight fails if net.ipv4.ip_forward is 0. On Ubuntu 26.04 it can
+# get switched back off after kubeadm-deps.sh runs (e.g. when containerd is
+# restarted above), so re-assert it here, just before init/join.
+# -------------------------------------------------------------------------
+echo "Verifying IP forwarding on all nodes..."
+for HOST in ${NODES}; do
+  ssh -o StrictHostKeyChecking=no "${HOST}" 'bash -s' << 'IP_FORWARD'
+set -euo pipefail
+sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]; then
+  echo "ERROR: net.ipv4.ip_forward is still 0 on $(hostname)"
+  exit 1
+fi
+IP_FORWARD
 done
 # -------------------------------------------------------------------------
 
@@ -75,8 +100,11 @@ JOIN_CMD=$(ssh -o StrictHostKeyChecking=no controller 'sudo kubeadm token create
 ssh -o StrictHostKeyChecking=no node-1 sudo "${JOIN_CMD}"
 
 # 6. Setup kubectl for local use on bchd
-bash $HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh
-mkdir -p $HOME/.kube
+if [ -f "${CONTAINERD_TOML}" ]; then
+  cp "${CONTAINERD_TOML}" /tmp/containerd_config.toml
+fi
+bash "$HOME/git/kubernetes-the-alta3-way/labs/setup/kubeadm-deps.sh"
+mkdir -p "$HOME/.kube"
 scp student@controller:/home/student/.kube/config /home/student/.kube/config
 
 # 7. Create local answer directory
