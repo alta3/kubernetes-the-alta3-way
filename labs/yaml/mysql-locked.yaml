@@ -3,6 +3,10 @@ kind: Pod
 metadata:
   name: mysql-locked
 spec:
+  # DO NOT REMOVE: Ubuntu 26.04 AppArmor blocks in-container signals and breaks this lab without it.
+  securityContext:
+    appArmorProfile:
+      type: Unconfined
   containers:
   - image: mysql:8-debian
     name: mysql

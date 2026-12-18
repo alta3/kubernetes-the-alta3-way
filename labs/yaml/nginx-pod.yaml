@@ -5,6 +5,10 @@ metadata:
   labels:
     what: what
 spec:
+  # DO NOT REMOVE: Ubuntu 26.04 AppArmor blocks in-container signals and breaks this lab without it.
+  securityContext:
+    appArmorProfile:
+      type: Unconfined
   containers:
   - name: nginx
     image: nginx:1.18.0
